@@ -11,6 +11,21 @@ IF OBJECT_ID('DBA.usp_UpdateStatisticsIfChanged','P') IS NULL
     EXEC('CREATE PROCEDURE DBA.usp_UpdateStatisticsIfChanged AS RETURN 0;');
 GO
 
+-- Accept a NULL role only for databases outside an AG.
+IF OBJECT_ID(N'DBA.WritableStatisticsDatabases', N'V') IS NULL
+    EXEC(N'CREATE VIEW DBA.WritableStatisticsDatabases AS SELECT 1 AS placeholder;');
+GO
+ALTER VIEW DBA.WritableStatisticsDatabases
+AS
+    SELECT d.name, d.database_id
+    FROM sys.databases AS d
+    WHERE d.state = 0 AND d.is_read_only = 0 AND d.source_database_id IS NULL
+      AND HAS_DBACCESS(d.name) = 1
+      AND DATABASEPROPERTYEX(d.name, 'Updateability') = 'READ_WRITE'
+      AND CASE WHEN d.replica_id IS NULL AND d.group_database_id IS NULL THEN 1
+               ELSE sys.fn_hadr_is_primary_replica(d.name) END = 1;
+GO
+
 -- Ensure log table exists in this utility DB
 IF OBJECT_ID('DBA.UpdateStatsLog','U') IS NULL
 BEGIN
@@ -80,8 +95,8 @@ GO
 /****** Output:      Rows logged to DBA.UpdateStatsLog with action, status, change%, command, and details.       ****/
 /******              Progress messages printed as stats are analyzed and updated.                                ****/
 /****** Created by:  Mike Fuller                                                                                 ****/
-/****** Date Updated: 2026-11-08                                                                                 ****/
-/****** Version:     2.2.0 (Change Tracking internal table statistics)                                            ****/
+/****** Date Updated: 2026-12-24                                                                                 ****/
+/****** Version:     2.3.0 (primary replica and logging checks)                                                   ****/
 /******                                                                                               ¯\_(ツ)_/¯ ****/
 /********************************************************************************************************************/
 ALTER PROCEDURE [DBA].[usp_UpdateStatisticsIfChanged]
@@ -91,7 +106,7 @@ ALTER PROCEDURE [DBA].[usp_UpdateStatisticsIfChanged]
       @ChangeScope             VARCHAR(20)   = NULL,   -- 'ALL_CHANGES' (exact case) or NULL
       @SampleMode              VARCHAR(12)   = 'DEFAULT', -- 'FULLSCAN' | 'DEFAULT' | 'SAMPLED' (exact case)
       @SamplePercent           DECIMAL(6,2)  = 1,   -- 1..100 when @SampleMode='SAMPLED' (rounded to INT)
-      @LogDatabase             SYSNAME       = NULL,   -- defaults to this utility DB if NULL
+      @LogDatabase             SYSNAME       = NULL,   -- NULL or this utility database
       @WhatIf                  BIT           = 1
 AS
 BEGIN
@@ -118,6 +133,9 @@ BEGIN
             (N'@SamplePercent',          N'DECIMAL(6,2)',   N'NULL',
                 N'When @SampleMode = SAMPLED: 1..100 (rounded to whole % on SQL 2014).',
                 N'@SamplePercent = 10.0'),
+            (N'@LogDatabase', N'SYSNAME', N'NULL',
+                N'NULL or the installation database. Run this procedure in the desired log database.',
+                N'@LogDatabase = N''UtilityDb'''),
             (N'@WhatIf',                 N'BIT',            N'1',
                 N'1=dry-run (log/print only); 0=execute UPDATE STATISTICS.',
                 N'@WhatIf = 0')
@@ -142,7 +160,7 @@ BEGIN
         RETURN;
     END;
 
-    IF @SampleMode COLLATE Latin1_General_CS_AS NOT IN (N'FULLSCAN', N'DEFAULT', N'SAMPLED')
+    IF @SampleMode IS NULL OR @SampleMode COLLATE Latin1_General_CS_AS NOT IN (N'FULLSCAN', N'DEFAULT', N'SAMPLED')
     BEGIN
         RAISERROR('@SampleMode must be FULLSCAN, DEFAULT, or SAMPLED (case-sensitive).',16,1);
         RETURN;
@@ -176,6 +194,15 @@ BEGIN
         RETURN;
     END;
 
+
+    IF @WhatIf IS NULL
+        THROW 51010, '@WhatIf must be 0 or 1.', 1;
+
+    IF @LogDatabase IS NOT NULL AND (LEN(@LogDatabase) = 0 OR ISNULL(DB_ID(@LogDatabase), -1) <> DB_ID())
+        THROW 51011, 'Run the statistics procedure in the desired log database or omit @LogDatabase.', 1;
+
+    IF NOT EXISTS (SELECT 1 FROM DBA.WritableStatisticsDatabases WHERE database_id = DB_ID())
+        THROW 51012, 'Statistics log database must be writable and locally primary if in an AG.', 1;
 
     -- Build target DB list (@TargetDatabases with ALL_USER_DBS and -DbName excludes)
     IF OBJECT_ID('tempdb..#targets') IS NOT NULL DROP TABLE #targets;
@@ -223,24 +250,22 @@ BEGIN
         SELECT d.name
         FROM sys.databases d
         WHERE d.name NOT IN (N'master',N'model',N'msdb',N'tempdb',N'distribution')
-          AND d.state = 0
-          AND d.is_read_only = 0;
+          AND d.source_database_id IS NULL;
     END;
 
     INSERT #targets(db_name)
-    SELECT i.db_name
+    SELECT DISTINCT d.name
     FROM #include AS i
     JOIN sys.databases d
-      ON d.name = i.db_name COLLATE DATABASE_DEFAULT
+      ON d.database_id = DB_ID(i.db_name)
     WHERE d.name NOT IN (N'master',N'model',N'msdb',N'tempdb',N'distribution')
-      AND d.state = 0
-      AND d.is_read_only = 0
-      AND NOT EXISTS (SELECT 1 FROM #targets t WHERE t.db_name = i.db_name COLLATE DATABASE_DEFAULT);
+      AND d.source_database_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM #targets t WHERE t.db_name = d.name);
 
     DELETE t
       FROM #targets t
       JOIN #exclude e
-        ON e.db_name = t.db_name COLLATE DATABASE_DEFAULT;
+        ON DB_ID(e.db_name) = DB_ID(t.db_name);
 
     IF NOT EXISTS (SELECT 1 FROM #targets)
     BEGIN
@@ -259,7 +284,7 @@ BEGIN
              + N'; ChangeScope=' + ISNULL(@ChangeScope,N'NULL')
              + N'; Threshold=' + ISNULL(CONVERT(NVARCHAR(32),@ChangeThresholdPercent),N'NULL')
              + N'; SampleMode=' + @SampleMode;
-    RAISERROR(@msg,10,1) WITH NOWAIT;
+    RAISERROR(N'%s',10,1,@msg) WITH NOWAIT;
 
     IF OBJECT_ID('tempdb..#candidates') IS NOT NULL DROP TABLE #candidates;
 
@@ -293,17 +318,18 @@ BEGIN
 
     WHILE @@FETCH_STATUS = 0
     BEGIN
-        IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name=@db AND state=0 AND is_read_only=0)
+        IF NOT EXISTS (SELECT 1 FROM DBA.WritableStatisticsDatabases WHERE name = @db)
         BEGIN
-            RAISERROR('Skipping database "%s": not ONLINE and read-write.',10,1,@db) WITH NOWAIT;
+            RAISERROR('Skipping database "%s": offline, inaccessible, read-only or no confirmed local AG primary.',10,1,@db) WITH NOWAIT;
             FETCH NEXT FROM cur_db INTO @db;
             CONTINUE;
         END;
 
+        BEGIN TRY
         SET @DynamicExec = QUOTENAME(@db) + N'.sys.sp_executesql';
 
         SET @msg = N'Analyzing database ' + QUOTENAME(@db) + N' for stats changes...';
-        RAISERROR(@msg,10,1) WITH NOWAIT;
+        RAISERROR(N'%s',10,1,@msg) WITH NOWAIT;
 
         SET @SQL = N'SET NOCOUNT ON;
 
@@ -466,13 +492,25 @@ BEGIN
              @pSampleMode             = @SampleMode,
              @pSamplePercent          = @SamplePercentInt;
 
+        END TRY
+        BEGIN CATCH
+            IF ERROR_NUMBER() NOT IN (976, 978, 983)
+                THROW;
+            -- The Change Tracking scan may fail after ordinary statistics were collected.
+            DELETE FROM #candidates WHERE database_name = @db;
+            SET @msg = ERROR_MESSAGE();
+            RAISERROR(N'Skipping database "%s" during analysis. %s',10,1,@db,@msg) WITH NOWAIT;
+            FETCH NEXT FROM cur_db INTO @db;
+            CONTINUE;
+        END CATCH;
+
         SELECT @cnt = COUNT(*)
         FROM #candidates
         WHERE database_name = @db;
 
         SET @msg = N'Completed analysis of ' + QUOTENAME(@db)
                  + N'; total candidates so far for this DB: ' + CONVERT(NVARCHAR(20), @cnt) + N'.';
-        RAISERROR(@msg,10,1) WITH NOWAIT;
+        RAISERROR(N'%s',10,1,@msg) WITH NOWAIT;
 
         FETCH NEXT FROM cur_db INTO @db;
     END;
@@ -498,6 +536,9 @@ BEGIN
         stats_name    SYSNAME     NOT NULL,
         cmd           NVARCHAR(MAX) NOT NULL
     );
+
+    IF NOT EXISTS (SELECT 1 FROM DBA.WritableStatisticsDatabases WHERE database_id = DB_ID())
+        THROW 51012, 'Statistics log database is no longer writable on this replica.', 1;
 
     INSERT DBA.UpdateStatsLog
     (
@@ -538,7 +579,7 @@ BEGIN
 
     SET @msg = N'Logged ' + CONVERT(NVARCHAR(20),(SELECT COUNT(*) FROM #todo))
              + N' statistics entries for run ' + CONVERT(NVARCHAR(36),@RunId) + N'.';
-    RAISERROR(@msg,10,1) WITH NOWAIT;
+    RAISERROR(N'%s',10,1,@msg) WITH NOWAIT;
 
     -- WhatIf: just show a summary and the first few commands
     IF @WhatIf = 1
@@ -577,16 +618,33 @@ BEGIN
         FROM #todo
         ORDER BY database_name, schema_name, table_name, stats_name;
 
+    DECLARE @skippedDb SYSNAME;
     OPEN cur_exec;
     FETCH NEXT FROM cur_exec
         INTO @log_id_exec, @db_exec, @schema_exec, @table_exec, @stats_exec, @cmd_exec;
 
     WHILE @@FETCH_STATUS = 0
     BEGIN
+        IF @skippedDb = @db_exec GOTO NextCommand;
+
+        IF NOT EXISTS (SELECT 1 FROM DBA.WritableStatisticsDatabases WHERE database_id = DB_ID())
+            THROW 51012, 'Statistics log database is no longer writable on this replica.', 1;
+
+        IF NOT EXISTS (SELECT 1 FROM DBA.WritableStatisticsDatabases WHERE name = @db_exec)
+        BEGIN
+            SET @msg = N'Skipping remaining updates. Target unavailable, read-only or no confirmed local AG primary.';
+            UPDATE DBA.UpdateStatsLog
+               SET [status] = 'SKIPPED', error_message = @msg
+             WHERE run_id = @RunId AND database_name = @db_exec AND [status] = 'PENDING';
+            RAISERROR(N'[%s] %s',10,1,@db_exec,@msg) WITH NOWAIT;
+            SET @skippedDb = @db_exec;
+            GOTO NextCommand;
+        END;
+
         SET @msg = N'Updating stats ' + QUOTENAME(@schema_exec) + N'.' + QUOTENAME(@table_exec)
                  + N'.' + QUOTENAME(@stats_exec)
                  + N' in database ' + QUOTENAME(@db_exec) + N'...';
-        RAISERROR(@msg,10,1) WITH NOWAIT;
+        RAISERROR(N'%s',10,1,@msg) WITH NOWAIT;
 
         BEGIN TRY
             EXEC sys.sp_executesql @cmd_exec;
@@ -598,7 +656,7 @@ BEGIN
             SET @msg = N'SUCCESS updating stats ' + QUOTENAME(@schema_exec) + N'.' + QUOTENAME(@table_exec)
                      + N'.' + QUOTENAME(@stats_exec)
                      + N' in database ' + QUOTENAME(@db_exec) + N'.';
-            RAISERROR(@msg,10,1) WITH NOWAIT;
+            RAISERROR(N'%s',10,1,@msg) WITH NOWAIT;
         END TRY
         BEGIN CATCH
             UPDATE DBA.UpdateStatsLog
@@ -615,9 +673,17 @@ BEGIN
                      + N'.' + QUOTENAME(@stats_exec)
                      + N' in database ' + QUOTENAME(@db_exec)
                      + N': ' + CONVERT(NVARCHAR(4000), ERROR_MESSAGE());
-            RAISERROR(@msg,10,1) WITH NOWAIT;
+            RAISERROR(N'%s',10,1,@msg) WITH NOWAIT;
+            IF ERROR_NUMBER() IN (976, 978, 983)
+            BEGIN
+                SET @skippedDb = @db_exec;
+                UPDATE DBA.UpdateStatsLog
+                   SET [status] = 'SKIPPED', error_message = N'Replica unavailable during previous command.'
+                 WHERE run_id = @RunId AND database_name = @db_exec AND [status] = 'PENDING';
+            END;
         END CATCH;
 
+        NextCommand:
         FETCH NEXT FROM cur_exec
             INTO @log_id_exec, @db_exec, @schema_exec, @table_exec, @stats_exec, @cmd_exec;
     END;
@@ -626,6 +692,6 @@ BEGIN
     DEALLOCATE cur_exec;
 
     SET @msg = N'Completed stats run ' + CONVERT(NVARCHAR(36),@RunId) + N'.';
-    RAISERROR(@msg,10,1) WITH NOWAIT;
+    RAISERROR(N'%s',10,1,@msg) WITH NOWAIT;
 END;
 GO
