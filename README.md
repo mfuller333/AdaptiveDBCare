@@ -1,7 +1,45 @@
 
-# AdaptiveDBCare — Multi-Database Index & Statistics Optimization Release
+# AdaptiveDBCare
 
-This release of **AdaptiveDBCare** introduces coordinated, cross-database index rebuild and statistics update capabilities, enhanced telemetry, safer sampling, richer logging, and improved operator visibility. It elevates AdaptiveDBCare from single-database routines into a unified, intelligent maintenance engine for large SQL Server estates.
+**SQL Server index and statistics maintenance by Michael Fuller** · [SQL Insider](https://sqlinsider.com/)
+
+[![SQL Server tests](https://github.com/mfuller333/AdaptiveDBCare/actions/workflows/sql-tests.yml/badge.svg?branch=master)](https://github.com/mfuller333/AdaptiveDBCare/actions/workflows/sql-tests.yml) · [Report a bug](https://github.com/mfuller333/AdaptiveDBCare/issues/new?template=bug.yml) · [Request a feature](https://github.com/mfuller333/AdaptiveDBCare/issues/new?template=feature.yml) · [Ask a SQL question](https://github.com/mfuller333/AdaptiveDBCare/issues/new?template=question.yml)
+
+A half-empty index can cost more to scan than a fragmented one. AdaptiveDBCare helps you inspect the evidence, preview the commands and decide which work belongs in your maintenance window.
+
+**Read the article** · [Rebuild Less, Perform More — Page Density & Index Maintenance for Modern SSDs](https://sqlinsider.com/2025/10/29/rebuild-less-perform-more-page-density-index-maintenance-for-modern-ssds/)
+
+| Procedure | What it checks | Where to review the decision |
+| --- | --- | --- |
+| [Index rebuilds 3.4](usp_RebuildIndexesIfBloated.sql) | Partition density, fill factor, fragment size and index usage | `DBA.IndexBloatRebuildLog` |
+| [Statistics 2.3.0](usp_UpdateStatisticsIfChanged.sql) | Modification counters, row counts and Change Tracking internal tables | `DBA.UpdateStatsLog` |
+
+## First preview
+
+Run the full scripts in a writable user database on an isolated SQL Server instance. Keep that database selected and replace `LabData` with your test database. These examples use the installation database for both logs. Previews scan metadata and write log rows.
+
+```sql
+DECLARE @utility sysname = DB_NAME();
+
+EXEC DBA.usp_RebuildIndexesIfBloated
+    @TargetDatabases = N'LabData',
+    @LogDatabase = @utility,
+    @MaxDOP = 1,
+    @WhatIf = 1;
+
+EXEC DBA.usp_UpdateStatisticsIfChanged
+    @TargetDatabases = N'LabData',
+    @ChangeScope = 'ALL_CHANGES',
+    @WhatIf = 1;
+```
+
+Review Messages and the logged commands before enabling execution. Check [availability group requirements](#availability-groups-in-rebuild-34-and-statistics-230) and the procedure headers when upgrading from a tagged release.
+
+## Requests and contributions
+
+[Search existing issues](https://github.com/mfuller333/AdaptiveDBCare/issues) before opening a request. Include the script version, SQL Server build and a small sanitized example. Keep credentials, production names and customer data out of public reports. New and reopened issues enter the [triage queue](https://github.com/mfuller333/AdaptiveDBCare/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22needs%20triage%22) and are assigned to the maintainer.
+
+For code changes, include a regression case and its expected log entries. The [index review guide](.agents/skills/review-index-maintenance/SKILL.md) and [statistics review guide](.agents/skills/review-statistics-maintenance/SKILL.md) cover the SQL checks. Pull requests run both integration suites on disposable LocalDB databases. Simulated role checks still need live AG validation.
 
 ---
 
@@ -14,17 +52,9 @@ This release of **AdaptiveDBCare** introduces coordinated, cross-database index 
 
 ## What this procedure does
 
-Rebuild **only** what’s bloated, and only what is truly harmful to SSD read-ahead.
+A rowstore leaf partition can qualify through low page density or through the combined read-ahead checks. The second path requires sufficient page count, small fragments, logical fragmentation, a qualifying fill factor and usage evidence. Density takes precedence when both paths qualify.
 
-This procedure scans **leaf-level rowstore** index **partitions** and flags a partition as a rebuild candidate when **one (or both)** of these conditions are true:
-
-* **Low page density**
-  `avg_page_space_used_in_percent < @MinPageDensityPct`
-* **Poor extent continuity**
-  `avg_fragment_size_in_pages < @MinAvgFragmentSizePages`
-  This is the metric that correlates to **read-ahead effectiveness** on SSD/NVMe.
-
-It then rebuilds **just those partitions**, optionally **ONLINE**, optionally **RESUMABLE**, respecting (or overriding) **FILLFACTOR** and **DATA_COMPRESSION**, and logs every decision.
+The procedure rebuilds **just those partitions**, optionally **ONLINE**, optionally **RESUMABLE**, respecting (or overriding) **FILLFACTOR** and **DATA_COMPRESSION**, and logs every decision.
 
 > **Works on SQL Server 2014–2025.** ONLINE/RESUMABLE features auto-downgrade based on edition and version (Enterprise/Developer/Evaluation for ONLINE; SQL 2019+ for RESUMABLE). Defaults to safe **WhatIf** mode.
 

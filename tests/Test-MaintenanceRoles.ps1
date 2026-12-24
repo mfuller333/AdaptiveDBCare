@@ -40,11 +40,14 @@ try {
     foreach ($db in @($databaseName, $target)) {
         Invoke-TestSql -Database master -Query "CREATE DATABASE [$db];"
         $created += $db
+        # Keep the read-only fixture open across separate sqlcmd sessions on Express.
+        Invoke-TestSql -Database master -Query "ALTER DATABASE [$db] SET AUTO_CLOSE OFF;"
         Invoke-TestSql -Database $db -Query @"
 CREATE TABLE dbo.Probe (Id int NOT NULL, Value int NOT NULL, Pad char(600) NOT NULL);
 INSERT dbo.Probe SELECT TOP (18000) ROW_NUMBER() OVER (ORDER BY a.object_id,b.object_id), 1, 'x'
 FROM sys.all_objects a CROSS JOIN sys.all_objects b;
-CREATE UNIQUE CLUSTERED INDEX IX_Probe ON dbo.Probe(Id);
+-- Stay below the guarded 55 percent threshold even before ghost cleanup.
+CREATE UNIQUE CLUSTERED INDEX IX_Probe ON dbo.Probe(Id) WITH (FILLFACTOR = 45);
 CREATE STATISTICS S_Value ON dbo.Probe(Value) WITH FULLSCAN;
 DELETE dbo.Probe WHERE Id % 2 = 0;
 "@
@@ -86,6 +89,8 @@ END CATCH;
 "@
     Invoke-TestSql -Database master -Query "ALTER DATABASE [$target] SET READ_ONLY;"
     Invoke-TestSql -Database $databaseName -Query @"
+IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name=N'$target' AND is_read_only=1)
+    THROW 51111, 'Read-only fixture did not retain its state.', 1;
 EXEC DBA.usp_UpdateStatisticsIfChanged @TargetDatabases=N'$target,$databaseName', @ChangeScope='ALL_CHANGES', @WhatIf=1;
 IF EXISTS (SELECT 1 FROM DBA.UpdateStatsLog WHERE database_name=N'$target')
     THROW 51103, 'Read-only target included.', 1;
