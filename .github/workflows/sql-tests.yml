@@ -1,0 +1,29 @@
+name: SQL Server tests
+on:
+  push:
+    branches: [master, 'maintenance/**']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Start disposable SQL Server LocalDB
+        shell: pwsh
+        run: |
+          Get-Command sqlcmd -ErrorAction Stop
+          SqlLocalDB create MaintenanceTests -s
+          if ($LASTEXITCODE) { throw 'LocalDB startup failed.' }
+      - name: Check maintenance commands and simulated replica roles
+        shell: pwsh
+        run: ./tests/Test-MaintenanceRoles.ps1 -ServerInstance '(localdb)\MaintenanceTests'
+      - name: Check Change Tracking statistics
+        shell: pwsh
+        run: ./tests/Test-ChangeTrackingStatistics.ps1 -ServerInstance '(localdb)\MaintenanceTests'

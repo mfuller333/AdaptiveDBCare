@@ -1,0 +1,42 @@
+name: SQL Server question
+description: Ask about setup, permissions, logging or maintenance decisions.
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues first. This report is public. Remove server names, credentials, customer data and sensitive SQL.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Index rebuilds
+        - Statistics and Change Tracking
+        - Availability groups
+        - Logging
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: SQL Server and procedure versions
+      description: Include edition, build, script header version and AG role if applicable.
+    validations:
+      required: false
+  - type: textarea
+    id: detail-0
+    attributes:
+      label: Question
+      description: What are you trying to understand?
+    validations:
+      required: true
+  - type: textarea
+    id: detail-1
+    attributes:
+      label: What you tried
+      description: Include sanitized parameters and relevant messages.
+    validations:
+      required: true

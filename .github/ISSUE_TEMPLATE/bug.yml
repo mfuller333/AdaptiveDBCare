@@ -1,0 +1,49 @@
+name: Bug report
+description: Report an unexpected result, command or SQL error.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues first. This report is public. Remove server names, credentials, customer data and sensitive SQL.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Index rebuilds
+        - Statistics and Change Tracking
+        - Availability groups
+        - Logging
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: SQL Server and procedure versions
+      description: Include edition, build, script header version and AG role if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: detail-0
+    attributes:
+      label: Reproduction steps
+      description: Include sanitized parameters, sample DDL and the smallest data set that reproduces the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: detail-1
+    attributes:
+      label: Expected result
+      description: What should the procedure have done?
+    validations:
+      required: true
+  - type: textarea
+    id: detail-2
+    attributes:
+      label: Actual result
+      description: Include the error number, message and relevant log status.
+    validations:
+      required: true
