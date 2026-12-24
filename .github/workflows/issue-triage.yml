@@ -1,0 +1,20 @@
+name: Issue triage
+on:
+  issues:
+    types: [opened, reopened]
+permissions:
+  issues: write
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Assign the maintainer and queue for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          gh api --method POST "repos/$REPOSITORY/issues/$ISSUE/assignees" -f "assignees[]=$OWNER" --silent
+          gh api --method POST "repos/$REPOSITORY/issues/$ISSUE/labels" -f "labels[]=needs triage" --silent

@@ -1,30 +1,60 @@
 
-# AdaptiveDBCare — Multi-Database Index & Statistics Optimization Release
+# AdaptiveDBCare
 
-This release of **AdaptiveDBCare** introduces coordinated, cross-database index rebuild and statistics update capabilities, enhanced telemetry, safer sampling, richer logging, and improved operator visibility. It elevates AdaptiveDBCare from single-database routines into a unified, intelligent maintenance engine for large SQL Server estates.
+**SQL Server index and statistics maintenance by Michael Fuller** · [SQL Insider](https://sqlinsider.com/)
+
+[![SQL Server tests](https://github.com/mfuller333/AdaptiveDBCare/actions/workflows/sql-tests.yml/badge.svg?branch=master)](https://github.com/mfuller333/AdaptiveDBCare/actions/workflows/sql-tests.yml) · [Report a bug](https://github.com/mfuller333/AdaptiveDBCare/issues/new?template=bug.yml) · [Request a feature](https://github.com/mfuller333/AdaptiveDBCare/issues/new?template=feature.yml) · [Ask a SQL question](https://github.com/mfuller333/AdaptiveDBCare/issues/new?template=question.yml)
+
+A half-empty index can cost more to scan than a fragmented one. AdaptiveDBCare helps you inspect the evidence, preview the commands and decide which work belongs in your maintenance window.
+
+**Read the article** · [Rebuild Less, Perform More — Page Density & Index Maintenance for Modern SSDs](https://sqlinsider.com/2025/10/29/rebuild-less-perform-more-page-density-index-maintenance-for-modern-ssds/)
+
+| Procedure | What it checks | Where to review the decision |
+| --- | --- | --- |
+| [Index rebuilds 3.4](usp_RebuildIndexesIfBloated.sql) | Partition density, fill factor, fragment size and index usage | `DBA.IndexBloatRebuildLog` |
+| [Statistics 2.3.0](usp_UpdateStatisticsIfChanged.sql) | Modification counters, row counts and Change Tracking internal tables | `DBA.UpdateStatsLog` |
+
+## First preview
+
+Run the full scripts in a writable user database on an isolated SQL Server instance. Keep that database selected and replace `LabData` with your test database. These examples use the installation database for both logs. Previews scan metadata and write log rows.
+
+```sql
+DECLARE @utility sysname = DB_NAME();
+
+EXEC DBA.usp_RebuildIndexesIfBloated
+    @TargetDatabases = N'LabData',
+    @LogDatabase = @utility,
+    @MaxDOP = 1,
+    @WhatIf = 1;
+
+EXEC DBA.usp_UpdateStatisticsIfChanged
+    @TargetDatabases = N'LabData',
+    @ChangeScope = 'ALL_CHANGES',
+    @WhatIf = 1;
+```
+
+Review Messages and the logged commands before enabling execution. Check [availability group requirements](#availability-groups-in-rebuild-34-and-statistics-230) and the procedure headers when upgrading from a tagged release.
+
+## Requests and contributions
+
+[Search existing issues](https://github.com/mfuller333/AdaptiveDBCare/issues) before opening a request. Include the script version, SQL Server build and a small sanitized example. Keep credentials, production names and customer data out of public reports. New and reopened issues enter the [triage queue](https://github.com/mfuller333/AdaptiveDBCare/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22needs%20triage%22) and are assigned to the maintainer.
+
+For code changes, include a regression case and its expected log entries. The [index review guide](.agents/skills/review-index-maintenance/SKILL.md) and [statistics review guide](.agents/skills/review-statistics-maintenance/SKILL.md) cover the SQL checks. Pull requests run both integration suites on disposable LocalDB databases. Simulated role checks still need live AG validation.
 
 ---
 
 # DBA.usp_RebuildIndexesIfBloated
 
-**Version:** **3.2**
-**Last updated:** **2026-02-16**
+**Version:** **3.4**
+**Last updated:** **2026-12-24**
 
 ---
 
 ## What this procedure does
 
-Rebuild **only** what’s bloated, and only what is truly harmful to SSD read-ahead.
+A rowstore leaf partition can qualify through low page density or through the combined read-ahead checks. The second path requires sufficient page count, small fragments, logical fragmentation, a qualifying fill factor and usage evidence. Density takes precedence when both paths qualify.
 
-This procedure scans **leaf-level rowstore** index **partitions** and flags a partition as a rebuild candidate when **one (or both)** of these conditions are true:
-
-* **Low page density**
-  `avg_page_space_used_in_percent < @MinPageDensityPct`
-* **Poor extent continuity**
-  `avg_fragment_size_in_pages < @MinAvgFragmentSizePages`
-  This is the metric that correlates to **read-ahead effectiveness** on SSD/NVMe.
-
-It then rebuilds **just those partitions**, optionally **ONLINE**, optionally **RESUMABLE**, respecting (or overriding) **FILLFACTOR** and **DATA_COMPRESSION**, and logs every decision.
+The procedure rebuilds **just those partitions**, optionally **ONLINE**, optionally **RESUMABLE**, respecting (or overriding) **FILLFACTOR** and **DATA_COMPRESSION**, and logs every decision.
 
 > **Works on SQL Server 2014–2025.** ONLINE/RESUMABLE features auto-downgrade based on edition and version (Enterprise/Developer/Evaluation for ONLINE; SQL 2019+ for RESUMABLE). Defaults to safe **WhatIf** mode.
 
@@ -87,6 +117,16 @@ Density-based rebuilds avoid rebuilding low fill factor indexes (intentional fre
 This prevents rebuilding “sparse by design” objects and immediately reintroducing the same free space the next time writes hit.
 
 ---
+
+## Availability groups in rebuild 3.4 and statistics 2.3.0
+
+Both scripts run locally. Each target must be online, accessible and writable. For an availability database the local replica must report primary. A secondary or an unknown role on an AG member disqualifies the database. Standalone databases remain eligible. The procedures check the log database as well, including during previews. They do not redirect work to another server.
+
+Rebuild 3.3 introduced target and log role checks and handling for error 976. Version 3.4 tightens unknown-role handling and rechecks before each queued rebuild. Statistics 2.3.0 installs `DBA.WritableStatisticsDatabases`, checks before analysis and rechecks before each queued update. If the target loses eligibility, remaining queued updates for it are marked `SKIPPED` with a reason. A failed attempt retains its error. Replica errors 976, 978 and 983 during statistics discovery discard partial results for that database.
+
+Run the full installation scripts in a writable utility database. Check [role function permissions](https://learn.microsoft.com/en-us/sql/relational-databases/system-functions/sys-fn-hadr-is-primary-replica-transact-sql) including `VIEW SERVER STATE`, target metadata visibility, maintenance permissions and log access under the job identity. A role check cannot prevent a failover during a statement. A lost connection or unavailable log can interrupt the job and leave incomplete log entries. Review those entries before rerunning.
+
+On a disposable instance run `./tests/Test-MaintenanceRoles.ps1 -ServerInstance .` and `./tests/Test-ChangeTrackingStatistics.ps1 -ServerInstance .`. They create and drop test databases. The role test substitutes primary, secondary and unknown inputs in a disposable copy of the statistics view and simulates role loss after logging. For live AG validation, use an isolated AG with a writable local utility database on each replica. Preview on both nodes with the job identity, compare against the actual roles, then repeat after a planned failover. Only the current primary should generate candidates for that AG database. Check a standalone target on both nodes and verify log placement and permissions before enabling execution.
 
 ## What’s new in 3.2
 
@@ -497,8 +537,8 @@ EXEC DBA.usp_RebuildIndexesIfBloated
 
 ## Versioning
 
-* **Version**: **3.2**
-* **Last updated**: **2026-02-16**
+* **Version**: **3.4**
+* **Last updated**: **2026-12-24**
 
 ---
 
@@ -512,8 +552,8 @@ MIT licensed. Rebuild responsibly.
 
 # DBA.usp_UpdateStatisticsIfChanged
 
-**Version:** **2.2.0**
-**Last updated:** **2026-11-08**
+**Version:** **2.3.0**
+**Last updated:** **2026-12-24**
 
 From a single utility DB, update statistics in one or many target databases only when they’ve changed, either by a threshold % or using `ALL_CHANGES`. Supports `FULLSCAN`, `DEFAULT`, or `SAMPLED <n>%`. All actions are centrally logged.
 
@@ -582,7 +622,7 @@ SQL Server's [`sp_updatestats`](https://learn.microsoft.com/sql/relational-datab
 | `@ChangeScope`            | VARCHAR(20)   |         NULL | Exact-case token ALL_CHANGES to update any stats with changes; otherwise threshold mode.      |
 | `@SampleMode`             | VARCHAR(12)   |    `DEFAULT` | Exact-case tokens: FULLSCAN, DEFAULT, SAMPLED.                                                |
 | `@SamplePercent`          | DECIMAL(6,2)  |            1 | Required when `@SampleMode='SAMPLED'`. Range `>0` to `<=100`; rounded to whole % on SQL 2014. |
-| `@LogDatabase`            | SYSNAME       |         NULL | Central log DB; defaults to this utility DB when NULL.                                        |
+| `@LogDatabase`            | SYSNAME       |         NULL | Use NULL or the installation database. A different name now raises error 51011.                                        |
 | `@WhatIf`                 | BIT           |            1 | `1` = DRYRUN (log/return only); `0` = execute.                                                |
 
 ---
@@ -631,8 +671,10 @@ EXEC DBA.usp_UpdateStatisticsIfChanged
 
 ### Two DBs, FULLSCAN (dry run), central log
 
+Install the statistics script in the database where you want `DBA.UpdateStatsLog`. Earlier versions silently ignored a different `@LogDatabase`. Review existing job steps before upgrading. To roll back, reinstall the previous scripts and review any dependencies before removing the new view. Preserve both logs.
+
 ```sql
-EXEC DBA.usp_UpdateStatisticsIfChanged
+EXEC UtilityDb.DBA.usp_UpdateStatisticsIfChanged
     @TargetDatabases = N'Orders,Inventory',
     @ChangeScope     = 'ALL_CHANGES',
     @SampleMode      = 'FULLSCAN',
@@ -658,8 +700,8 @@ Run `tests/Test-ChangeTrackingStatistics.ps1` with a disposable SQL Server test 
 
 ## Versioning
 
-* **Version**: 2.2.0
-* **Last updated**: 2026-11-08
+* **Version**: 2.3.0
+* **Last updated**: 2026-12-24
 
 ---
 

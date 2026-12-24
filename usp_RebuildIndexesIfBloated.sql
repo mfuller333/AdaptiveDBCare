@@ -50,8 +50,8 @@ IF OBJECT_ID('DBA.usp_RebuildIndexesIfBloated','P') IS NULL
 /******                 source_fill_factor, fill_factor_guard_applied                                       ******/
 /******                                                                                                     ******/
 /****** Created by:   Mike Fuller                                                                           ******/
-/****** Date Updated: 2026-03-09                                                                            ******/
-/****** Version:      3.3                                                                         ¯\_(ツ)_/¯******/
+/****** Date Updated: 2026-12-24                                                                            ******/
+/****** Version:      3.4                                                                         ¯\_(ツ)_/¯******/
 /*****************************************************************************************************************/
 
 ALTER PROCEDURE [DBA].[usp_RebuildIndexesIfBloated]
@@ -174,6 +174,9 @@ BEGIN
         SET @EffectiveSampleMode = 'DETAILED';
 
     -- validation
+    IF @WhatIf IS NULL
+        THROW 51010, '@WhatIf must be 0 or 1.', 1;
+
     IF @TargetDatabases IS NULL OR LTRIM(RTRIM(@TargetDatabases)) = N''
     BEGIN RAISERROR('@TargetDatabases is required.',16,1); RETURN; END
 
@@ -347,7 +350,8 @@ BEGIN
         AND d.is_read_only = 0
         AND HAS_DBACCESS(d.name) = 1
         AND DATABASEPROPERTYEX(d.name, 'Updateability') = 'READ_WRITE'
-        AND COALESCE(sys.fn_hadr_is_primary_replica(d.name), 1) = 1;
+        AND CASE WHEN d.replica_id IS NULL AND d.group_database_id IS NULL THEN 1
+               ELSE sys.fn_hadr_is_primary_replica(d.name) END = 1;
     END
     ELSE 
     BEGIN 
@@ -365,7 +369,8 @@ BEGIN
         AND d.is_read_only = 0
         AND HAS_DBACCESS(d.name) = 1
         AND DATABASEPROPERTYEX(d.name, 'Updateability') = 'READ_WRITE'
-        AND COALESCE(sys.fn_hadr_is_primary_replica(d.name), 1) = 1
+        AND CASE WHEN d.replica_id IS NULL AND d.group_database_id IS NULL THEN 1
+               ELSE sys.fn_hadr_is_primary_replica(d.name) END = 1
         AND NOT EXISTS
         (
             SELECT 1
@@ -524,7 +529,8 @@ BEGIN
             AND d.is_read_only = 0
             AND HAS_DBACCESS(d.name) = 1
             AND DATABASEPROPERTYEX(d.name, 'Updateability') = 'READ_WRITE'
-            AND COALESCE(sys.fn_hadr_is_primary_replica(d.name), 1) = 1
+            AND CASE WHEN d.replica_id IS NULL AND d.group_database_id IS NULL THEN 1
+               ELSE sys.fn_hadr_is_primary_replica(d.name) END = 1
         )
         BEGIN
             RAISERROR(
@@ -550,9 +556,11 @@ BEGIN
             FROM sys.databases AS d
             WHERE d.name = @LogDb
             AND d.state = 0
+            AND d.is_read_only = 0
             AND HAS_DBACCESS(d.name) = 1
             AND DATABASEPROPERTYEX(d.name, 'Updateability') = 'READ_WRITE'
-            AND COALESCE(sys.fn_hadr_is_primary_replica(d.name), 1) = 1
+            AND CASE WHEN d.replica_id IS NULL AND d.group_database_id IS NULL THEN 1
+               ELSE sys.fn_hadr_is_primary_replica(d.name) END = 1
         )
         BEGIN
             RAISERROR(
@@ -1439,6 +1447,37 @@ BEGIN
 
             IF @pWhatIf = 0
             BEGIN
+                -- The scan and earlier commands can outlast a role change.
+                IF NOT EXISTS
+                (
+                    SELECT 1 FROM sys.databases AS d
+                    WHERE d.name = @pLogDb AND d.state = 0 AND d.is_read_only = 0
+                      AND HAS_DBACCESS(d.name) = 1
+                      AND DATABASEPROPERTYEX(d.name, ''Updateability'') = ''READ_WRITE''
+                      AND CASE WHEN d.replica_id IS NULL AND d.group_database_id IS NULL THEN 1
+                              ELSE sys.fn_hadr_is_primary_replica(d.name) END = 1
+                )
+                    THROW 51013, ''Rebuild log database is no longer writable on this replica.'', 1;
+
+                IF NOT EXISTS
+                (
+                    SELECT 1 FROM sys.databases AS d
+                    WHERE d.name = @pDbName AND d.state = 0 AND d.is_read_only = 0
+                      AND HAS_DBACCESS(d.name) = 1
+                      AND DATABASEPROPERTYEX(d.name, ''Updateability'') = ''READ_WRITE''
+                      AND CASE WHEN d.replica_id IS NULL AND d.group_database_id IS NULL THEN 1
+                              ELSE sys.fn_hadr_is_primary_replica(d.name) END = 1
+                )
+                BEGIN
+                    UPDATE l
+                    SET [status] = ''SKIPPED'', error_message = N''Target no longer writable on this replica.''
+                    FROM ' + @qLogDb + N'.[DBA].[IndexBloatRebuildLog] AS l
+                    JOIN #exec AS e ON e.log_id = l.log_id
+                    WHERE e.rn >= @i AND l.[status] = ''PENDING'';
+                    RAISERROR(N''Skipping remaining rebuilds for [%s] on this replica.'', 10, 1, @pDbName) WITH NOWAIT;
+                    RETURN;
+                END;
+
                 BEGIN TRY
                     UPDATE l
                     SET [status] = ''RUNNING''
@@ -1594,6 +1633,7 @@ BEGIN
             EXEC sys.sp_executesql
                 @sql,
                 N'@pDbName SYSNAME,
+                @pLogDb SYSNAME,
                 @pMinPageDensityPct DECIMAL(5,2),
                 @pMinPageCount INT,
                 @pMinAvgFragSizePages INT,
@@ -1624,6 +1664,7 @@ BEGIN
                 @pStopAtUtc DATETIME2(3),
                 @pStopRequested BIT OUTPUT',
                 @pDbName                       = @db,
+                @pLogDb                        = @LogDb,
                 @pMinPageDensityPct            = @MinPageDensityPct,
                 @pMinPageCount                 = @MinPageCount,
                 @pMinAvgFragSizePages          = @MinAvgFragmentSizePages,
@@ -1655,7 +1696,7 @@ BEGIN
                 @pStopRequested                = @StopRequested OUTPUT;
         END TRY
         BEGIN CATCH
-            IF ERROR_NUMBER() = 976
+            IF ERROR_NUMBER() IN (976, 978, 983)
             BEGIN
                 RAISERROR(
                     N'Skipping database [%s]: database is not queryable on this replica at execution time (AG secondary or suspended data movement).',
